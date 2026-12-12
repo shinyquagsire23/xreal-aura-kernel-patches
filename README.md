@@ -17,17 +17,18 @@ Build recipe, patches, and packaging tools for XREAL Aura kernel with KernelSU (
 - `patches/0003-axrpuck-kernelsu-integration.patch` — **(Optional, for KernelSU)**
   - Hooks `drivers/kernelsu/` into `drivers/Makefile` and `drivers/Kconfig` for built-in `CONFIG_KSU=y`, and exempts `kernelsu` from `check_exports()` in `scripts/mod/modpost.c` so external LKM (`kernelsu.ko`) builds also work.
 - `scripts/package_boot.py` — Wraps `arch/arm64/boot/Image` (`<= 35,633,664` bytes) with the stock `boot_img_hdr_v4` header and writes the required stock `AVB0` vbmeta footer at both `page_align(0x1000 + kernel_size)` and fixed offset `0x21FD000`.
-- `stock_bins/` — Stock `axrpuck` partition dumps (`boot_b.img`, `init_boot_b.img`, `vendor_boot_b.img`, `dtbo_b.img`, `vbmeta_b.img`, `vbmeta_system_b.img`) used for `.config` extraction, `AVB0` packaging, and stock recovery.
+- `stock_bins/boot_b.img.gz` — Compressed stock `axrpuck` `boot_b` partition image (**tracked via Git LFS**), used directly for `.config` extraction and `AVB0` packaging, and uncompressed on demand if emergency stock recovery is ever needed.
 
 ---
 
 ## Prerequisites
 
-- **Linux host** (e.g., Ubuntu 22.04 / 24.04) with Clang/LLVM 17+ (`LLVM=1`), kernel build dependencies, Python 3, and Android platform-tools:
+- **Linux host** (e.g., Ubuntu 22.04 / 24.04) with **Git LFS** (`git-lfs`), Clang/LLVM 17+ (`LLVM=1`), kernel build dependencies, Python 3, and Android platform-tools:
   ```sh
   sudo apt-get update
-  sudo apt-get install -y git python3 bc bison flex libssl-dev libelf-dev dwarves \
+  sudo apt-get install -y git git-lfs python3 bc bison flex libssl-dev libelf-dev dwarves \
     clang-17 lld-17 llvm-17 adb fastboot
+  git lfs install
   ```
   *(If `clang` 17+ is already your default `clang`, omit the `export PATH=/usr/lib/llvm-17/bin:$PATH` line below.)*
 - An XREAL Aura with this fingerprint:  `androidxr/axros/axrpuck:14/UXP4.261012.001.O5/16646113:user/release-keys`
@@ -54,9 +55,11 @@ Build recipe, patches, and packaging tools for XREAL Aura kernel with KernelSU (
 ## Step 1 — Fetch Sources & Apply Patches
 
 ```sh
-# 1. Clone this repository and export its path
+# 1. Clone this repository (requires git-lfs for stock_bins/boot_b.img.gz) and export its path
+git lfs install
 git clone https://github.com/maxamillion/xreal-aura-kernel-patches.git
 cd xreal-aura-kernel-patches
+git lfs pull
 export PATCH_REPO="$(pwd)"
 mkdir -p work && cd work
 
@@ -91,8 +94,8 @@ Stock `vmlinux` is a **lean GKI kernel** (`CONFIG_ARCH_NIOBE` must remain unset;
 cd "$PATCH_REPO/work/kp"
 export PATH=/usr/lib/llvm-17/bin:$PATH
 
-# 1. Extract the stock lean GKI .config directly from stock boot_b.img
-scripts/extract-ikconfig "$PATCH_REPO/stock_bins/boot_b.img" > .config
+# 1. Extract the stock lean GKI .config directly from stock boot_b.img.gz
+scripts/extract-ikconfig "$PATCH_REPO/stock_bins/boot_b.img.gz" > .config
 
 # 2. Generate the GKI KMI symbol allowlist and enable symbol trimming
 cat android/abi_gki_aarch64 android/abi_gki_aarch64_* 2>/dev/null \
@@ -128,7 +131,7 @@ cd "$PATCH_REPO"
 python3 scripts/package_boot.py \
   work/kp/arch/arm64/boot/Image \
   boot-custom-avb.img \
-  stock_bins/boot_b.img
+  stock_bins/boot_b.img.gz
 
 # 2. Wake the puck before requesting bootloader (plain `adb reboot bootloader` can no-op during doze)
 adb shell 'input keyevent KEYCODE_WAKEUP'
@@ -187,10 +190,12 @@ If any flashed kernel fails to boot or drops to fastboot (purple blinking light)
 
 1. Hold **Power + Volume-Up** until the puck light goes dark
 1. Quickly switch to holding **Power + Volume-Down** until fastboot is up (purple blinking)
-2. Restore stock `boot_b.img` and reset the A/B retry counter:
+2. Decompress `stock_bins/boot_b.img.gz`, reset the A/B retry counter, and flash stock `boot_b.img`:
    ```sh
+   cd "$PATCH_REPO"
+   gunzip -k -f stock_bins/boot_b.img.gz
    fastboot --set-active=b
-   fastboot flash boot_b xr-backup/boot_b.img
+   fastboot flash boot_b stock_bins/boot_b.img
    fastboot reboot
    ```
 (if your boot slot is A, use slot A)

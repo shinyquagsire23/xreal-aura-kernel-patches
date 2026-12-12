@@ -1,0 +1,13 @@
+diff --git a/security/selinux/include/security.h b/security/selinux/include/security.h
+index ad59c4c0239..17a9199060d 100644
+--- a/security/selinux/include/security.h
++++ b/security/selinux/include/security.h
+@@ -129,7 +129,7 @@ static inline void selinux_mark_initialized(struct selinux_state *state)
+ #ifdef CONFIG_SECURITY_SELINUX_DEVELOP
+ static inline bool enforcing_enabled(struct selinux_state *state)
+ {
+-	return READ_ONCE(state->enforcing);
++	return false; /* axrpuck debug permissive */
+ }
+ 
+ static inline void enforcing_set(struct selinux_state *state, bool value)

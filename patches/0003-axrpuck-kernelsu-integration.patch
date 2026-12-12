@@ -1,0 +1,36 @@
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index 38bb839de14..c99418711e4 100644
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -241,4 +241,6 @@ source "drivers/peci/Kconfig"
+ 
+ source "drivers/hte/Kconfig"
+ 
++source "drivers/kernelsu/Kconfig"
++
+ endmenu
+diff --git a/drivers/Makefile b/drivers/Makefile
+index 56c19bc156f..ec9d29b1520 100644
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -190,3 +190,4 @@ obj-$(CONFIG_COUNTER)		+= counter/
+ obj-$(CONFIG_MOST)		+= most/
+ obj-$(CONFIG_PECI)		+= peci/
+ obj-$(CONFIG_HTE)		+= hte/
++obj-$(CONFIG_KSU)		+= kernelsu/
+diff --git a/scripts/mod/modpost.c b/scripts/mod/modpost.c
+index e03438c3503..0876efc6a2a 100644
+--- a/scripts/mod/modpost.c
++++ b/scripts/mod/modpost.c
+@@ -2159,7 +2159,10 @@ static void write_mod_c_file(struct module *mod)
+ 	int ret;
+ 
+ 	check_modname_len(mod);
+-	check_exports(mod);
++	/* KernelSU LKM resolves non-exported vmlinux symbols via kallsyms at init */
++	if (strcmp(mod->name, "kernelsu") != 0 &&
++	    !(strlen(mod->name) > 9 && strcmp(mod->name + strlen(mod->name) - 9, "/kernelsu") == 0))
++		check_exports(mod);
+ 
+ 	add_header(&buf, mod);
+ 	add_exported_symbols(&buf, mod);

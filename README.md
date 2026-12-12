@@ -6,21 +6,6 @@ Build recipe, patches, and packaging tools for XREAL Aura kernel with KernelSU (
 
 ---
 
-## Repository Contents
-
-- `patches/0001-axrpuck-gki-module-crc-and-localversion.patch` — **(Required)**
-  - Disables GKI `MODULE_SIG_PROTECT` symbol enforcement in `kernel/module/gki_module.c` while keeping `CONFIG_MODULE_SIG_PROTECT=y` (freeing ~542 KiB of `.rodata`), allowing all **382** stock `/system_dlkm` and `/vendor_dlkm` modules to load — including `rfkill.ko` (required for SLIMbus audio & boot completion) and `mii.ko` → `usbnet.ko` → `cdc_ether.ko` → `cdc_ncm.ko` (required for the USB-C `eth0` link used by `FramesProtocol` gRPC clock sync and XR head tracking).
-  - Bypasses `MODVERSIONS` symbol-CRC rejection in `kernel/module/version.c` as a safety net against minor config perturbations.
-  - Sets `scripts/setlocalversion` to emit `-android14-11-maybe-dirty` so `uname -r` matches `6.1.162-android14-11-maybe-dirty`.
-- `patches/0002-axrpuck-debug-selinux-permissive.patch` — **(Optional, debug only)**
-  - Forces permissive SELinux (`security/selinux/include/security.h`) so unprivileged `adb exec-out dmesg` works during non-rooted bring-up. **Omit this patch when building with KernelSU** so Android runs in stock `SELinux Enforcing` mode.
-- `patches/0003-axrpuck-kernelsu-integration.patch` — **(Optional, for KernelSU)**
-  - Hooks `drivers/kernelsu/` into `drivers/Makefile` and `drivers/Kconfig` for built-in `CONFIG_KSU=y`, and exempts `kernelsu` from `check_exports()` in `scripts/mod/modpost.c` so external LKM (`kernelsu.ko`) builds also work.
-- `scripts/package_boot.py` — Wraps `arch/arm64/boot/Image` (`<= 35,633,664` bytes) with the stock `boot_img_hdr_v4` header and writes the required stock `AVB0` vbmeta footer at both `page_align(0x1000 + kernel_size)` and fixed offset `0x21FD000`.
-- `stock_bins/boot_b.img.gz` — Compressed stock `axrpuck` `boot_b` partition image (**tracked via Git LFS**), used directly for `.config` extraction and `AVB0` packaging, and uncompressed on demand if emergency stock recovery is ever needed.
-
----
-
 ## Prerequisites
 
 - **Linux host** (e.g., Ubuntu 22.04 / 24.04) with **Git LFS** (`git-lfs`), Clang/LLVM 17+ (`LLVM=1`), kernel build dependencies, Python 3, and Android platform-tools:
@@ -199,3 +184,18 @@ If any flashed kernel fails to boot or drops to fastboot (purple blinking light)
    fastboot reboot
    ```
 (if your boot slot is A, use slot A)
+
+---
+
+## Repository Contents
+
+- `patches/0001-axrpuck-gki-module-crc-and-localversion.patch` — **(Required)**
+  - Disables GKI `MODULE_SIG_PROTECT` symbol enforcement in `kernel/module/gki_module.c` while keeping `CONFIG_MODULE_SIG_PROTECT=y` (freeing ~542 KiB of `.rodata`), allowing all **382** stock `/system_dlkm` and `/vendor_dlkm` modules to load — including `rfkill.ko` (required for SLIMbus audio & boot completion) and `mii.ko` → `usbnet.ko` → `cdc_ether.ko` → `cdc_ncm.ko` (required for the USB-C `eth0` link used by `FramesProtocol` gRPC clock sync and XR head tracking).
+  - Bypasses `MODVERSIONS` symbol-CRC rejection in `kernel/module/version.c` as a safety net against minor config perturbations.
+  - Sets `scripts/setlocalversion` to emit `-android14-11-maybe-dirty` so `uname -r` matches `6.1.162-android14-11-maybe-dirty`.
+- `patches/0002-axrpuck-debug-selinux-permissive.patch` — **(Optional, debug only)**
+  - Forces permissive SELinux (`security/selinux/include/security.h`) so unprivileged `adb exec-out dmesg` works during non-rooted bring-up. **Omit this patch when building with KernelSU** so Android runs in stock `SELinux Enforcing` mode.
+- `patches/0003-axrpuck-kernelsu-integration.patch` — **(Optional, for KernelSU)**
+  - Hooks `drivers/kernelsu/` into `drivers/Makefile` and `drivers/Kconfig` for built-in `CONFIG_KSU=y`, and exempts `kernelsu` from `check_exports()` in `scripts/mod/modpost.c` so external LKM (`kernelsu.ko`) builds also work.
+- `scripts/package_boot.py` — Wraps `arch/arm64/boot/Image` (`<= 35,633,664` bytes) with the stock `boot_img_hdr_v4` header and writes the required stock `AVB0` vbmeta footer at both `page_align(0x1000 + kernel_size)` and fixed offset `0x21FD000`.
+- `stock_bins/boot_b.img.gz` — Compressed stock `axrpuck` `boot_b` partition image (**tracked via Git LFS**), used directly for `.config` extraction and `AVB0` packaging, and uncompressed on demand if emergency stock recovery is ever needed.

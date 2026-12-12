@@ -131,6 +131,8 @@ fastboot reboot
 > **Important Bootloader Notes:**
 > - **Always run `fastboot --set-active=b` before flashing:** Failed/incomplete boots decrement `slot-retry-count:b` (7 tries). Once it hits `0`, ABL marks `slot-unbootable:b:yes` and drops straight to fastboot even if a good image is flashed afterward.
 
+(if your boot slot is A, use slot A)
+
 ---
 
 ## Step 4 — Post-Flash Verification & KernelSU Setup

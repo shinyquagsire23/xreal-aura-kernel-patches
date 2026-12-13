@@ -1,0 +1,122 @@
+#!/system/bin/sh
+# xr-fan: Query or hot-swap XREAL Aura MAX31760 puck cooling fan curves live
+set -e
+
+MODDIR="/data/adb/modules/xreal_fan_curve"
+CFG_ENV="$MODDIR/config.env"
+STOCK_JSON="$MODDIR/files/thermal_info_config.stock.json"
+OUT_JSON="$MODDIR/files/thermal_info_config.json"
+STAGE_DIR="/dev/.xr_fan_curve"
+TARGET_JSON="/vendor/etc/thermal_info_config.json"
+GEN_BIN="$MODDIR/system/bin/xr-fan-gen"
+FAN_DIR="/sys/devices/virtual/fan/max31760"
+
+load_cfg() {
+    PROFILE="aggressive"
+    if [ -f "$CFG_ENV" ]; then
+        # shellcheck disable=SC1090
+        . "$CFG_ENV"
+    fi
+}
+
+show_status() {
+    load_cfg
+    live_ver="$(dumpsys android.hardware.thermal.IThermal/default 2>/dev/null | awk '/Thermal-Info Version:/{print $3; exit}')"
+    cur_rpm="$(cat "$FAN_DIR/speed_tc1" 2>/dev/null || echo unknown)"
+    tgt_rpm="$(cat "$FAN_DIR/target_rpm" 2>/dev/null || echo unknown)"
+    pwm_raw="$(cat "$FAN_DIR/pwm_duty" 2>/dev/null || echo 0)"
+    spd_ctl="$(cat "$FAN_DIR/speed_control" 2>/dev/null || echo unknown)"
+    cdev_st="$(cat /dev/thermal/cdev-by-name/fan-max31760/cur_state 2>/dev/null || echo unknown)"
+    pwm_pct="$(awk -v p="$pwm_raw" 'BEGIN { printf "%.1f%%", (p + 0) / 100.0 }')"
+
+    temps="$(dumpsys android.hardware.thermal.IThermal/default 2>/dev/null | awk '
+    { sub(/\r$/, "") }
+    /getCachedTemperatures:/ { in_cache=1; in_cur=0; next }
+    /getCurrentTemperatures:/ { in_cache=0; in_cur=1; next }
+    /getTemperatureThresholds:/ { in_cache=0; in_cur=0; next }
+    in_cache && /Name: VIRTUAL-SKIN / {
+        for (i=1; i<=NF; i++) if ($i == "CachedValue:") skin = ($(i+1)+0)/1000.0
+    }
+    in_cur && /Name: VIRTUAL-SKIN / {
+        for (i=1; i<=NF; i++) if ($i == "CurrentValue:" && $(i+1) != "nan") skin = $(i+1)+0
+    }
+    in_cur && /Type: CPU / {
+        for (i=1; i<=NF; i++) if ($i == "CurrentValue:") { v=$(i+1)+0; if (v > max_cpu) max_cpu=v }
+    }
+    in_cur && /Type: GPU / {
+        for (i=1; i<=NF; i++) if ($i == "CurrentValue:") { v=$(i+1)+0; if (v > max_gpu) max_gpu=v }
+    }
+    in_cur && /Name: sys-therm-7 / {
+        for (i=1; i<=NF; i++) if ($i == "CurrentValue:") shell=$(i+1)+0
+    }
+    END {
+        printf "VIRTUAL-SKIN=%.1fC (shell=%.1fC), Peak CPU=%.1fC, Peak GPU=%.1fC", skin, shell, max_cpu, max_gpu
+    }')"
+
+    echo "Configured fan profile  : $PROFILE"
+    echo "Live Thermal-HAL config : ${live_ver:-unknown}"
+    echo "Live MAX31760 fan speed : ${cur_rpm} RPM (target=${tgt_rpm} RPM, pwm=${pwm_pct}, state=${cdev_st}/100 [ctl=${spd_ctl}])"
+    echo "Live temperatures       : ${temps:-unknown}"
+}
+
+apply_profile() {
+    NEW_PROF="$1"
+    case "$NEW_PROF" in
+        default)     NEW_PROF="aggressive" ;;
+        performance) NEW_PROF="turbo" ;;
+        full|100)    NEW_PROF="max" ;;
+        aggressive|balanced|turbo|max|stock) ;;
+        *)
+            echo "Usage: xr-fan [status | aggressive | balanced | turbo | max | stock]" >&2
+            exit 1
+            ;;
+    esac
+
+    if [ ! -f "$STOCK_JSON" ]; then
+        echo "Error: $STOCK_JSON not found (is xreal_fan_curve installed?)" >&2
+        exit 1
+    fi
+
+    "$GEN_BIN" "$STOCK_JSON" "$OUT_JSON" "$NEW_PROF"
+    echo "PROFILE=\"$NEW_PROF\"" > "$CFG_ENV"
+
+    JSON_CTX="$(/system/bin/stat -c '%C' "$TARGET_JSON" 2>/dev/null || echo u:object_r:vendor_configs_file:s0)"
+    mkdir -p "$STAGE_DIR"
+    umount -l "$TARGET_JSON" 2>/dev/null || true
+    umount -l "$STAGE_DIR" 2>/dev/null || true
+    mount -t tmpfs -o size=1M,mode=0755 tmpfs "$STAGE_DIR"
+
+    cp -f "$OUT_JSON" "$STAGE_DIR/thermal_info_config.json"
+    chown 0:0 "$STAGE_DIR/thermal_info_config.json"
+    chmod 0644 "$STAGE_DIR/thermal_info_config.json"
+    chcon "$JSON_CTX" "$STAGE_DIR/thermal_info_config.json" 2>/dev/null || true
+    mount --bind "$STAGE_DIR/thermal_info_config.json" "$TARGET_JSON"
+    mount -o remount,ro "$STAGE_DIR" 2>/dev/null || true
+
+    if [ -w "$FAN_DIR/speed_fixed_flag" ]; then
+        echo 0 > "$FAN_DIR/speed_fixed_flag" 2>/dev/null || true
+    fi
+
+    stop vendor.thermal-hal 2>/dev/null || true
+    /system/bin/sleep 1
+    start vendor.thermal-hal 2>/dev/null || true
+    # Wait briefly for Thermal-HAL to finish its initial sensor pass and vote on fan RPM
+    /system/bin/sleep 2
+
+    echo "Applied fan profile '$NEW_PROF' and hot-reloaded vendor.thermal-hal."
+    show_status
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+    status)
+        show_status
+        ;;
+    aggressive|default|balanced|turbo|performance|max|full|100|stock)
+        apply_profile "$cmd"
+        ;;
+    *)
+        echo "Usage: xr-fan [status | aggressive | balanced | turbo | max | stock]" >&2
+        exit 1
+        ;;
+esac

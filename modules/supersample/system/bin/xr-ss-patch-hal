@@ -1,0 +1,71 @@
+#!/system/bin/sh
+# On-device binary patcher for /system/bin/hw/android.hardware.xr-service.
+# Injects a 340-byte AArch64 trampoline at 0xa01d0 (unused zero padding at the end of
+# PT_LOAD[3] RX segment) hooked from HeadsetCompositorConfig copy-ctor (0x3b8d0) so
+# HeadsetProperties eye-buffer dimensions scale dynamically by `xr.headset_hal.supersample_bp`
+# (basis points: 13333 = 1.3333x -> 2560x1600/eye, 15000 = 1.50x -> 2880x1800/eye, 0 = off).
+#
+# Usage: xr-ss-patch-hal <stock_xr_service_bin> <out_xr_service_bin>
+
+set -e
+
+SRC_BIN="$1"
+OUT_BIN="$2"
+
+[ -f "$SRC_BIN" ] || { echo "Error: missing $SRC_BIN" >&2; exit 1; }
+
+read_hex() {
+    od -v -An -tx1 -j "$1" -N "$2" "$SRC_BIN" | tr -d ' \n'
+}
+
+write_hex() {
+    off="$1"
+    hex="$2"
+    # Convert hex string into \xNN escapes and write via toybox /system/bin/printf + dd
+    esc="$(/system/bin/printf '%s' "$hex" | sed 's/../\\x&/g')"
+    # shellcheck disable=SC2059
+    /system/bin/printf "$esc" | dd of="$OUT_BIN" bs=1 seek="$off" conv=notrunc 2>/dev/null
+}
+
+# 1. Verify expected stock instruction at 0x3b8d0 (243920): str q2, [x19, #0x160] (625a803d)
+ORIG_INSN="$(read_hex 243920 4)"
+if [ "$ORIG_INSN" != "625a803d" ]; then
+    echo "Error: unexpected bytes at 0x3b8d0 in $SRC_BIN (got $ORIG_INSN, expected 625a803d)" >&2
+    exit 1
+fi
+
+# 2. Verify PT_LOAD[3] p_filesz at 0x108 (264) is 0x7e1c8 (c8e1070000000000)
+ORIG_FILESZ="$(read_hex 264 8)"
+if [ "$ORIG_FILESZ" != "c8e1070000000000" ]; then
+    echo "Error: unexpected PT_LOAD[3].p_filesz at 0x108 (got $ORIG_FILESZ, expected c8e1070000000000)" >&2
+    exit 1
+fi
+
+# 3. Verify 340 bytes at 0xa01d0 (655824) are all zero padding
+PAD_NONZERO="$(od -v -An -tx1 -j 655824 -N 340 "$SRC_BIN" | tr -d ' \n0')"
+if [ -n "$PAD_NONZERO" ]; then
+    echo "Error: 0xa01d0..0xa0324 in $SRC_BIN is not empty padding" >&2
+    exit 1
+fi
+
+cp -f "$SRC_BIN" "$OUT_BIN"
+
+# 4. Extend PT_LOAD[3] p_filesz (0x108 = 264) and p_memsz (0x110 = 272) to 0x7e400
+write_hex 264 "00e407000000000000e4070000000000"
+
+# 5. Patch 0x3b8d0 (243920): bl 0xa01d0 (0x94019240 -> 40920194 LE)
+write_hex 243920 "40920194"
+
+# 6. Write 340-byte AArch64 trampoline + field table + "xr.headset_hal.supersample_bp\0" at 0xa01d0 (655824)
+TRAMP_HEX="3f2303d5625a803dff0302d1fd7b06a9f45707a9fd830191e0080010e1030091f0ffff971f000071ed000054e0030091e1031faa42018052cafeff97f403002a02000014d4040018f403003488a983529f02086b8b03005408358c529f02086b2c030054085387529f02086b9582881a8a0300100de284520e71825249014079290200344b0940394c0d40397f0100718f02951a686a69b828010034087daf9b08010e8b0809cd9a907d01530801100b910500510801310a686a29b84a110091efffff17e00313aaf45747a9fd7b46a9ff030291bf2303d5c0035fd61534000014000010180000041c000110200001049000000294000002980000029c000002a0000102a4000102a8000102ac000102c0000002c4000002c8000002cc000002d0000102d4000102d8000102dc0001020000000078722e686561647365745f68616c2e737570657273616d706c655f6270000000"
+write_hex 655824 "$TRAMP_HEX"
+
+# Verify patched bytes (hook, PH[3], and full 340-byte trampoline)
+[ "$(od -v -An -tx1 -j 243920 -N 4 "$OUT_BIN" | tr -d ' \n')" = "40920194" ] || {
+    echo "Error: post-patch verification failed at 0x3b8d0" >&2
+    exit 1
+}
+[ "$(od -v -An -tx1 -j 655824 -N 340 "$OUT_BIN" | tr -d ' \n')" = "$TRAMP_HEX" ] || {
+    echo "Error: post-patch verification failed at 0xa01d0" >&2
+    exit 1
+}

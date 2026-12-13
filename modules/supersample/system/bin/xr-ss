@@ -1,0 +1,240 @@
+#!/system/bin/sh
+# xr-ss: Query or configure XREAL Aura eye-buffer supersampling & anisotropic filtering
+set -e
+
+MODDIR="/data/adb/modules/xreal_supersample"
+CFG_ENV="$MODDIR/config.env"
+STOCK_JSON="$MODDIR/files/niobe_device_config.stock.json"
+OUT_JSON="$MODDIR/files/niobe_device_config.json"
+OUT_HAL="$MODDIR/files/android.hardware.xr-service"
+STAGE_DIR="/dev/.xr_supersample"
+TARGET_JSON="/vendor/etc/xr/niobe_device_config.json"
+TARGET_HAL="/system/bin/hw/android.hardware.xr-service"
+GEN_BIN="$MODDIR/system/bin/xr-ss-gen"
+
+aniso_to_enum() {
+    case "$1" in
+        0|0x|1|1x|off|none|enum:0) echo 0 ;;
+        2|2x|enum:1)               echo 1 ;;
+        4|4x|enum:2)               echo 2 ;;
+        8|8x|enum:3)               echo 3 ;;
+        16|16x|enum:4)             echo 4 ;;
+        *)
+            echo "Error: invalid anisotropic level '$1' (valid: 0, 2, 4, 8, 16)" >&2
+            return 1
+            ;;
+    esac
+}
+
+aniso_to_samples() {
+    case "$1" in
+        0) echo "0" ;;
+        1) echo "2" ;;
+        2) echo "4" ;;
+        3) echo "8" ;;
+        4) echo "16" ;;
+        *) echo "0" ;;
+    esac
+}
+
+scale_to_bp() {
+    awk -v s="$1" 'BEGIN {
+        if (s + 0 <= 0) { print 0; exit }
+        printf "%d\n", int((s + 0.0) * 10000.0 + 0.5)
+    }'
+}
+
+load_cfg() {
+    SCALE="1.333333"
+    LABEL="1.33x (2560x1600/eye)"
+    ANISO="8"
+    if [ -f "$CFG_ENV" ]; then
+        # shellcheck disable=SC1090
+        . "$CFG_ENV"
+    fi
+}
+
+show_status() {
+    load_cfg
+    cfg_enum="$(aniso_to_enum "$ANISO" 2>/dev/null || echo 3)"
+    cfg_samples="$(aniso_to_samples "$cfg_enum")"
+    cfg_bp="$(scale_to_bp "$SCALE")"
+    live_bp="$(getprop xr.headset_hal.supersample_bp)"
+    echo "Configured preset       : ${LABEL} (scale=${SCALE}, bp=${cfg_bp}, anisotropic=${cfg_samples}x [enum=${cfg_enum}])"
+    if [ -n "$live_bp" ]; then
+        echo "Headset HAL property    : xr.headset_hal.supersample_bp=${live_bp}"
+    fi
+
+    dumpsys cpm 2>/dev/null | awk '
+    /type=STEREO_PROJECTION isSysUi=true/ && spf == "" {
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^buffer=/) {
+                spf = $i
+                sub(/^buffer=/, "", spf)
+            }
+        }
+    }
+    /Compositor Frames:/ && fps == "" {
+        fps = $0
+        sub(/^[[:space:]]+/, "", fps)
+    }
+    /Compositor GPU Time/ && gpu == "" {
+        gpu = $0
+        sub(/^[[:space:]]+/, "", gpu)
+    }
+    /^Compositor configuration:/ && cfg == "" {
+        cfg = $0
+        if (match(cfg, /recommended_application_width=[0-9]+/)) {
+            rw = substr(cfg, RSTART + 30, RLENGTH - 30) + 0
+        }
+        if (match(cfg, /recommended_application_height=[0-9]+/)) {
+            rh = substr(cfg, RSTART + 31, RLENGTH - 31) + 0
+        }
+        if (match(cfg, /max_application_width=[0-9]+/)) {
+            mw = substr(cfg, RSTART + 22, RLENGTH - 22) + 0
+        }
+        if (match(cfg, /max_application_height=[0-9]+/)) {
+            mh = substr(cfg, RSTART + 23, RLENGTH - 23) + 0
+        }
+        if (match(cfg, /, anisotropic_filter=[0-9]+/)) {
+            af = substr(cfg, RSTART + 21, RLENGTH - 21) + 0
+        }
+        if (match(cfg, /recommended_outer_width=[0-9]+/)) {
+            ow = substr(cfg, RSTART + 24, RLENGTH - 24) + 0
+        }
+        if (match(cfg, /recommended_outer_height=[0-9]+/)) {
+            oh = substr(cfg, RSTART + 25, RLENGTH - 25) + 0
+        }
+    }
+    END {
+        af_s = (af == 1 ? 2 : (af == 2 ? 4 : (af == 3 ? 8 : (af == 4 ? 16 : 0))))
+        if (rw > 0 && rh > 0) {
+            printf "Live CPM eye config     : %dx%d/eye (%dx%d stereo), max %dx%d/eye, quad %dx%d, aniso=%dx [enum=%d]\n", rw/2, rh, rw, rh, mw/2, mh, ow, oh, af_s, af
+        }
+        if (spf != "") printf "Live SpaceFlinger buffer: %s per eye\n", spf
+        if (fps != "") printf "Live CPM frame stats    : %s\n", fps
+        if (gpu != "") printf "Live CPM GPU timings    : %s\n", gpu
+    }' || true
+}
+
+stage_bind_mounts() {
+    ANISO_ENUM="$1"
+    BP="$2"
+    JSON_CTX="$(/system/bin/stat -c '%C' "$TARGET_JSON" 2>/dev/null || echo u:object_r:vendor_configs_file:s0)"
+    HAL_CTX="$(/system/bin/stat -c '%C' "$TARGET_HAL" 2>/dev/null || echo u:object_r:xrheadset_exec:s0)"
+    mkdir -p "$STAGE_DIR"
+    umount -l "$TARGET_JSON" 2>/dev/null || true
+    umount -l "$TARGET_HAL" 2>/dev/null || true
+    umount -l "$STAGE_DIR" 2>/dev/null || true
+    mount -t tmpfs -o size=4M,mode=0755,suid,exec tmpfs "$STAGE_DIR"
+
+    cp -f "$OUT_JSON" "$STAGE_DIR/niobe_device_config.json"
+    chown 0:0 "$STAGE_DIR/niobe_device_config.json"
+    chmod 0644 "$STAGE_DIR/niobe_device_config.json"
+    chcon "$JSON_CTX" "$STAGE_DIR/niobe_device_config.json" 2>/dev/null || true
+    mount --bind "$STAGE_DIR/niobe_device_config.json" "$TARGET_JSON"
+
+    if [ -f "$OUT_HAL" ]; then
+        cp -f "$OUT_HAL" "$STAGE_DIR/android.hardware.xr-service"
+        chown 0:2000 "$STAGE_DIR/android.hardware.xr-service"
+        chmod 0755 "$STAGE_DIR/android.hardware.xr-service"
+        chcon "$HAL_CTX" "$STAGE_DIR/android.hardware.xr-service" 2>/dev/null || true
+        mount --bind "$STAGE_DIR/android.hardware.xr-service" "$TARGET_HAL"
+    fi
+
+    mount -o remount,ro,suid,exec "$STAGE_DIR" 2>/dev/null || true
+    setprop xr.headset_hal.supersample_bp "$BP" 2>/dev/null || true
+    setprop compositor.anisotropic_filter "$ANISO_ENUM" 2>/dev/null || true
+    setprop cpm.compositor.backchannel.anisotropic_filter "$ANISO_ENUM" 2>/dev/null || true
+}
+
+restart_userspace() {
+    echo "Restarting Android XR HAL + userspace in background (detached so Wi-Fi ADB stays safe)..."
+    nohup sh -c 'stop; stop android.hardware.xr-service; sleep 1; start android.hardware.xr-service; start' >/dev/null 2>&1 </dev/null &
+}
+
+cmd="${1:-status}"
+RESTART="0"
+for arg in "$@"; do
+    [ "$arg" = "--restart" ] && RESTART="1"
+done
+
+case "$cmd" in
+    status)
+        show_status
+        ;;
+    --restart|restart)
+        restart_userspace
+        ;;
+    off)
+        load_cfg
+        SCALE="0"
+        LABEL="off (1920x1200/eye stock, max 1920x1200/eye)"
+        ANISO="0"
+        [ -n "${2:-}" ] && [ "${2:-}" != "--restart" ] && ANISO="$2"
+        ;;
+    1|1.0|1.0x|stock)
+        load_cfg
+        SCALE="1.0"
+        LABEL="1.0x (1920x1200/eye, max 2880x1800/eye)"
+        [ -n "${2:-}" ] && [ "${2:-}" != "--restart" ] && ANISO="$2"
+        ;;
+    1.25|1.25x)
+        load_cfg
+        SCALE="1.25"
+        LABEL="1.25x (2400x1500/eye)"
+        [ -n "${2:-}" ] && [ "${2:-}" != "--restart" ] && ANISO="$2"
+        ;;
+    1.33|1.33x|default)
+        load_cfg
+        SCALE="1.333333"
+        LABEL="1.33x (2560x1600/eye)"
+        [ -n "${2:-}" ] && [ "${2:-}" != "--restart" ] && ANISO="$2"
+        ;;
+    1.5|1.50|1.5x)
+        load_cfg
+        SCALE="1.5"
+        LABEL="1.50x (2880x1800/eye)"
+        [ -n "${2:-}" ] && [ "${2:-}" != "--restart" ] && ANISO="$2"
+        ;;
+    [0-9]*)
+        load_cfg
+        RAW="${cmd%x}"
+        if ! awk -v s="$RAW" 'BEGIN{exit !(s+0 >= 0.75 && s+0 <= 2.5)}'; then
+            echo "Error: scale '$RAW' out of safe range [0.75 .. 2.5]" >&2
+            exit 1
+        fi
+        SCALE="$RAW"
+        LABEL="${RAW}x"
+        [ -n "${2:-}" ] && [ "${2:-}" != "--restart" ] && ANISO="$2"
+        ;;
+    *)
+        echo "Usage: xr-ss [status | 1.0 | 1.25 | 1.33 | 1.5 | off | <scale>] [0|2|4|8|16] [--restart]" >&2
+        exit 1
+        ;;
+esac
+
+if [ "$cmd" != "status" ] && [ "$cmd" != "--restart" ] && [ "$cmd" != "restart" ]; then
+    if [ ! -f "$STOCK_JSON" ]; then
+        echo "Error: $STOCK_JSON not found (is xreal_supersample installed?)" >&2
+        exit 1
+    fi
+    ANISO_ENUM="$(aniso_to_enum "$ANISO")"
+    ANISO="$(aniso_to_samples "$ANISO_ENUM")"
+    BP="$(scale_to_bp "$SCALE")"
+    {
+        echo "SCALE=\"$SCALE\""
+        echo "LABEL=\"$LABEL\""
+        echo "ANISO=\"$ANISO\""
+    } > "$CFG_ENV"
+
+    "$GEN_BIN" "$STOCK_JSON" "$OUT_JSON" "$SCALE" "$ANISO"
+    stage_bind_mounts "$ANISO_ENUM" "$BP"
+    echo "Updated supersampling config: $LABEL (bp=$BP, aniso=${ANISO}x [enum=${ANISO_ENUM}])."
+    show_status
+    if [ "$RESTART" = "1" ]; then
+        restart_userspace
+    else
+        echo "Note: Run 'adb reboot' (recommended) or 'xr-ss --restart' for CPM/SpaceFlinger to reallocate swapchains."
+    fi
+fi

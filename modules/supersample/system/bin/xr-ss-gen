@@ -1,0 +1,125 @@
+#!/system/bin/sh
+# Shared generator for /vendor/etc/xr/niobe_device_config.json supersampling & anisotropic filter.
+# Usage: xr-ss-gen <stock_json> <out_json> <scale_float> <aniso_samples: 0|2|4|8|16>
+#
+# Important architectural notes:
+# 1. Layer::AnisotropicFilter in libvulkan_compositor.so (SamplerCache 0xcb2658) is a 5-entry
+#    enum (0..4) mapping to {0.0f, 2.0f, 4.0f, 8.0f, 16.0f}. Values >= 5 return nullptr and
+#    abort surfaceflinger ("Forgot to bind tex!").
+# 2. Keep "application_resolution_scale": 1.0! SpaceFlinger multiplies recommended_application_*
+#    by application_resolution_scale (clamped to max_application_*), so scaling recommended_*
+#    directly while keeping application_resolution_scale at 1.0 gives exact 1:1 preset sizes
+#    (e.g. 1.3333x -> 2560x1600/eye, 1.50x -> 2880x1800/eye) while leaving max_* unlocked at
+#    >= 1.50x for OpenXR apps.
+
+set -e
+
+SRC_JSON="$1"
+OUT_JSON="$2"
+SCALE="${3:-1.333333}"
+ANISO_SPEC="${4:-8}"
+
+case "$ANISO_SPEC" in
+    0|0x|1|1x|off|none|enum:0) ANISO_ENUM=0 ;;
+    2|2x|enum:1)               ANISO_ENUM=1 ;;
+    4|4x|enum:2)               ANISO_ENUM=2 ;;
+    8|8x|enum:3)               ANISO_ENUM=3 ;;
+    16|16x|enum:4)             ANISO_ENUM=4 ;;
+    *)
+        echo "Error: invalid anisotropic filter level '$ANISO_SPEC' (valid: 0, 2, 4, 8, 16)" >&2
+        exit 1
+        ;;
+esac
+
+awk -v scale="$SCALE" -v aniso_enum="$ANISO_ENUM" '
+function align_even(v,    iv) {
+    iv = int(v + 0.5)
+    if (iv % 2 != 0) iv = iv + 1
+    return iv
+}
+function align_stereo_width(v,    per_eye) {
+    # Keep per-eye width divisible by 8 (total stereo width divisible by 16)
+    # so 1.25x (2400), 1.33x (2560), and 1.50x (2880) preserve exact 16:10 aspect.
+    per_eye = int(((v / 2.0) + 4.0) / 8.0) * 8
+    if (per_eye < 640) per_eye = 640
+    return per_eye * 2
+}
+function align_height(v,    h) {
+    # Keep height divisible by 4 so 1.25x (1500), 1.33x (1600), and 1.50x (1800) are exact.
+    h = int((v + 2.0) / 4.0) * 4
+    if (h < 480) h = 480
+    return h
+}
+function replace_num(line, new_num) {
+    if (match(line, /[0-9]+(\.[0-9]+)?/)) {
+        return substr(line, 1, RSTART - 1) new_num substr(line, RSTART + RLENGTH)
+    }
+    return line
+}
+function extract_num(line) {
+    if (match(line, /[0-9]+(\.[0-9]+)?/)) {
+        return substr(line, RSTART, RLENGTH) + 0.0
+    }
+    return 0
+}
+{
+    # Strip any previously injected anisotropic_filter lines for idempotency
+    if ($0 ~ /"(foveated_)?anisotropic_filter"[[:space:]]*:/) {
+        next
+    }
+
+    if ($0 ~ /"application_resolution_scale"[[:space:]]*:/) {
+        printf "        \"application_resolution_scale\": 1.0,\n"
+        if (aniso_enum + 0 > 0 && aniso_enum + 0 <= 4) {
+            printf "        \"anisotropic_filter\": %d,\n", aniso_enum + 0
+        }
+        next
+    }
+
+    if (scale + 0 <= 0) {
+        print $0
+        next
+    }
+
+    # Stereo full-buffer recommended width/height (stock 3840x1200 = 1920x1200/eye)
+    if ($0 ~ /"recommended_application_width"[[:space:]]*:/) {
+        base = extract_num($0)
+        print replace_num($0, align_stereo_width(base * scale))
+        next
+    }
+    if ($0 ~ /"recommended_application_height"[[:space:]]*:/) {
+        base = extract_num($0)
+        print replace_num($0, align_height(base * scale))
+        next
+    }
+
+    # Unlock max_application_width/height to at least 1.5x (or scale if > 1.5x)
+    # so OpenXR apps (e.g. OpenVRLink) can also request higher swapchain sizes.
+    if ($0 ~ /"max_application_width"[[:space:]]*:/) {
+        base = extract_num($0)
+        m = (scale > 1.5 ? scale : 1.5)
+        print replace_num($0, align_stereo_width(base * m))
+        next
+    }
+    if ($0 ~ /"max_application_height"[[:space:]]*:/) {
+        base = extract_num($0)
+        m = (scale > 1.5 ? scale : 1.5)
+        print replace_num($0, align_height(base * m))
+        next
+    }
+
+    # OpenXR quad / foveated view dimensions (stock 1619x1869 / 1448x1672)
+    if ($0 ~ /"recommended_(outer|inner|eyetracked_outer|eyetracked_inner)_(width|height)"[[:space:]]*:/) {
+        base = extract_num($0)
+        print replace_num($0, align_even(base * scale))
+        next
+    }
+    if ($0 ~ /"max_(outer|inner|eyetracked_outer|eyetracked_inner)_(width|height)"[[:space:]]*:/) {
+        base = extract_num($0)
+        m = (scale > 1.5 ? scale : 1.5)
+        print replace_num($0, align_even(base * m))
+        next
+    }
+
+    print $0
+}' "$SRC_JSON" > "$OUT_JSON"

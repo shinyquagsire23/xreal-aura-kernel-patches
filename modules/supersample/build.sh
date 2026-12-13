@@ -7,6 +7,7 @@ OUT_ZIP="${1:-$SCRIPT_DIR/supersample.zip}"
 chmod 0755 \
     "$SCRIPT_DIR/customize.sh" \
     "$SCRIPT_DIR/post-fs-data.sh" \
+    "$SCRIPT_DIR/service.sh" \
     "$SCRIPT_DIR/action.sh" \
     "$SCRIPT_DIR/uninstall.sh" \
     "$SCRIPT_DIR/system/bin/xr-ss" \
@@ -21,6 +22,7 @@ rm -f "$OUT_ZIP"
         config.env \
         customize.sh \
         post-fs-data.sh \
+        service.sh \
         action.sh \
         uninstall.sh \
         system \

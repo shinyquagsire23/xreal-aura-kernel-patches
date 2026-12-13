@@ -1,8 +1,9 @@
 #!/system/bin/sh
-# Runs synchronously during `on post-fs-data` before init starts `android.hardware.xr-service`
-# and `surfaceflinger` / `cpm`.
+# Runs synchronously during `on post-fs-data` before init starts `zygote`,
+# `android.hardware.xr-service`, and `surfaceflinger` / `cpm`.
 # Stages the patched `android.hardware.xr-service` and `niobe_device_config.json` into an
-# executable read-only `suid` tmpfs with their exact SELinux labels and bind-mounts them.
+# executable read-only `suid` tmpfs with their exact SELinux labels, bind-mounts them,
+# and sets lockstep 2D panel high-DPI + SpaceFlinger Impress MSAA / defoveation properties.
 
 MODDIR="${0%/*}"
 LOG="$MODDIR/mount.log"
@@ -35,6 +36,27 @@ scale_to_bp() {
     }'
 }
 
+calc_panel_dpi() {
+    awk -v s="$1" -v p2d="$2" 'BEGIN {
+        if (p2d + 0 <= 0 || s + 0 <= 1.0) { print 240; exit }
+        # Round to nearest 4 so 1280dp x 800dp maps to clean even pixel dimensions
+        dpi = int(((240.0 * (s + 0.0)) + 2.0) / 4.0) * 4
+        if (dpi < 240) dpi = 240
+        if (dpi > 480) dpi = 480
+        print dpi
+    }'
+}
+
+set_prop() {
+    if command -v resetprop >/dev/null 2>&1; then
+        resetprop -n "$1" "$2" 2>/dev/null || true
+    elif [ -x /data/adb/ksu/bin/resetprop ]; then
+        /data/adb/ksu/bin/resetprop -n "$1" "$2" 2>/dev/null || true
+    else
+        setprop "$1" "$2" 2>/dev/null || true
+    fi
+}
+
 {
     echo "=== xreal_supersample post-fs-data ($(date)) ==="
 
@@ -44,12 +66,15 @@ scale_to_bp() {
 
     SCALE="1.333333"
     ANISO="8"
+    PANEL_2D="1"
+    MSAA="4"
     if [ -f "$CFG_ENV" ]; then
         # shellcheck disable=SC1090
         . "$CFG_ENV"
     fi
     ANISO_ENUM="$(aniso_to_enum "$ANISO")"
     BP="$(scale_to_bp "$SCALE")"
+    PANEL_DPI="$(calc_panel_dpi "$SCALE" "$PANEL_2D")"
 
     if [ ! -f "$STOCK_JSON" ] && [ -f "$TARGET_JSON" ]; then
         mkdir -p "$MODDIR/files"
@@ -89,12 +114,18 @@ scale_to_bp() {
 
     mount -o remount,ro,suid,exec "$STAGE" 2>/dev/null || true
 
-    if command -v resetprop >/dev/null 2>&1; then
-        resetprop -n xr.headset_hal.supersample_bp "$BP" || true
-        resetprop -n compositor.anisotropic_filter "$ANISO_ENUM" || true
+    set_prop xr.headset_hal.supersample_bp "$BP"
+    set_prop compositor.anisotropic_filter "$ANISO_ENUM"
+
+    if [ "$BP" -gt 0 ]; then
+        set_prop ro.sf.lcd_density "$PANEL_DPI"
+        set_prop ix.sysui.foveation_level "0"
+        set_prop ix.sysui.msaa_sample_count "$MSAA"
     else
-        setprop xr.headset_hal.supersample_bp "$BP" 2>/dev/null || true
-        setprop compositor.anisotropic_filter "$ANISO_ENUM" 2>/dev/null || true
+        set_prop ro.sf.lcd_density "240"
+        set_prop ix.sysui.foveation_level "1"
+        set_prop ix.sysui.msaa_sample_count "0"
     fi
-    echo "Configured scale=$SCALE (bp=$BP), aniso=${ANISO}x (enum=$ANISO_ENUM)"
+
+    echo "Configured scale=$SCALE (bp=$BP), aniso=${ANISO}x (enum=$ANISO_ENUM), 2D panel_dpi=$PANEL_DPI, sysui_msaa=${MSAA}x, sysui_foveation=0"
 } >"$LOG" 2>&1

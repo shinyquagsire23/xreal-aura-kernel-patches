@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# xr-ss: Query or configure XREAL Aura eye-buffer supersampling & anisotropic filtering
+# xr-ss: Query or configure XREAL Aura eye-buffer & 2D panel supersampling
 set -e
 
 MODDIR="/data/adb/modules/xreal_supersample"
@@ -44,14 +44,65 @@ scale_to_bp() {
     }'
 }
 
+calc_panel_dpi() {
+    awk -v s="$1" -v p2d="$2" 'BEGIN {
+        if (p2d + 0 <= 0 || s + 0 <= 1.0) { print 240; exit }
+        dpi = int(((240.0 * (s + 0.0)) + 2.0) / 4.0) * 4
+        if (dpi < 240) dpi = 240
+        if (dpi > 480) dpi = 480
+        print dpi
+    }'
+}
+
+set_prop() {
+    if command -v resetprop >/dev/null 2>&1; then
+        resetprop -n "$1" "$2" 2>/dev/null || true
+    elif [ -x /data/adb/ksu/bin/resetprop ]; then
+        /data/adb/ksu/bin/resetprop -n "$1" "$2" 2>/dev/null || true
+    else
+        setprop "$1" "$2" 2>/dev/null || true
+    fi
+}
+
 load_cfg() {
     SCALE="1.333333"
     LABEL="1.33x (2560x1600/eye)"
     ANISO="8"
+    PANEL_2D="1"
+    MSAA="4"
     if [ -f "$CFG_ENV" ]; then
         # shellcheck disable=SC1090
         . "$CFG_ENV"
     fi
+}
+
+apply_2d_panel_wm() {
+    PANEL_DPI="$1"
+    BP="$2"
+    if [ "$BP" -gt 10000 ] && [ "${PANEL_2D:-1}" != "0" ] && [ "$PANEL_DPI" -gt 240 ]; then
+        service call window 8 i32 0 i32 "$((PANEL_DPI * 8))" i32 "$((PANEL_DPI * 5))" >/dev/null 2>&1 || true
+        service call window 13 i32 0 i32 "$PANEL_DPI" i32 0 >/dev/null 2>&1 || true
+    else
+        service call window 9 i32 0 >/dev/null 2>&1 || true
+        service call window 14 i32 0 i32 0 >/dev/null 2>&1 || true
+    fi
+}
+
+get_disp0_info() {
+    dumpsys display 2>/dev/null | awk '
+    /mOverrideDisplayInfo=DisplayInfo\{"HDMI Screen", displayId 0/ {
+        sub(/\r$/, "")
+        sz = "unknown"; dpi = "unknown"
+        if (match($0, /real [0-9]+ x [0-9]+/)) {
+            sz = substr($0, RSTART + 5, RLENGTH - 5)
+            gsub(/ /, "", sz)
+        }
+        if (match($0, /density [0-9]+/)) {
+            dpi = substr($0, RSTART + 8, RLENGTH - 8)
+        }
+        print sz " @ " dpi " dpi"
+        exit
+    }'
 }
 
 show_status() {
@@ -59,11 +110,19 @@ show_status() {
     cfg_enum="$(aniso_to_enum "$ANISO" 2>/dev/null || echo 3)"
     cfg_samples="$(aniso_to_samples "$cfg_enum")"
     cfg_bp="$(scale_to_bp "$SCALE")"
+    cfg_dpi="$(calc_panel_dpi "$SCALE" "$PANEL_2D")"
     live_bp="$(getprop xr.headset_hal.supersample_bp)"
+    live_sf_dpi="$(getprop ro.sf.lcd_density)"
+    live_fov="$(getprop ix.sysui.foveation_level)"
+    live_msaa="$(getprop ix.sysui.msaa_sample_count)"
+    disp0_info="$(get_disp0_info)"
+
     echo "Configured preset       : ${LABEL} (scale=${SCALE}, bp=${cfg_bp}, anisotropic=${cfg_samples}x [enum=${cfg_enum}])"
+    echo "Configured 2D panels    : $([ "$PANEL_2D" != "0" ] && [ "$cfg_dpi" -gt 240 ] && echo "$((cfg_dpi * 8))x$((cfg_dpi * 5)) @ ${cfg_dpi} dpi" || echo "stock (1920x1200 @ 240 dpi)"), SysUI MSAA=${MSAA}x, foveation=off"
     if [ -n "$live_bp" ]; then
         echo "Headset HAL property    : xr.headset_hal.supersample_bp=${live_bp}"
     fi
+    echo "Live 2D panel state     : ro.sf.lcd_density=${live_sf_dpi:-240}, Display 0=${disp0_info:-unknown}, msaa=${live_msaa:-0}x, foveation=${live_fov:-1}"
 
     dumpsys cpm 2>/dev/null | awk '
     /type=STEREO_PROJECTION isSysUi=true/ && spf == "" {
@@ -71,6 +130,14 @@ show_status() {
             if ($i ~ /^buffer=/) {
                 spf = $i
                 sub(/^buffer=/, "", spf)
+            }
+        }
+    }
+    /isSysUi=true/ && /computedPixelsPerMeter=/ && spf_ppm == "" {
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^pixelsPerMeter=/ && $i != "pixelsPerMeter=-1.000000") {
+                spf_ppm = $i
+                sub(/^pixelsPerMeter=/, "", spf_ppm)
             }
         }
     }
@@ -111,7 +178,7 @@ show_status() {
         if (rw > 0 && rh > 0) {
             printf "Live CPM eye config     : %dx%d/eye (%dx%d stereo), max %dx%d/eye, quad %dx%d, aniso=%dx [enum=%d]\n", rw/2, rh, rw, rh, mw/2, mh, ow, oh, af_s, af
         }
-        if (spf != "") printf "Live SpaceFlinger buffer: %s per eye\n", spf
+        if (spf != "") printf "Live SpaceFlinger buffer: %s per eye%s\n", spf, (spf_ppm != "" ? " (SysUI ppm=" spf_ppm ")" : "")
         if (fps != "") printf "Live CPM frame stats    : %s\n", fps
         if (gpu != "") printf "Live CPM GPU timings    : %s\n", gpu
     }' || true
@@ -120,6 +187,7 @@ show_status() {
 stage_bind_mounts() {
     ANISO_ENUM="$1"
     BP="$2"
+    PANEL_DPI="$3"
     JSON_CTX="$(/system/bin/stat -c '%C' "$TARGET_JSON" 2>/dev/null || echo u:object_r:vendor_configs_file:s0)"
     HAL_CTX="$(/system/bin/stat -c '%C' "$TARGET_HAL" 2>/dev/null || echo u:object_r:xrheadset_exec:s0)"
     mkdir -p "$STAGE_DIR"
@@ -143,20 +211,44 @@ stage_bind_mounts() {
     fi
 
     mount -o remount,ro,suid,exec "$STAGE_DIR" 2>/dev/null || true
-    setprop xr.headset_hal.supersample_bp "$BP" 2>/dev/null || true
-    setprop compositor.anisotropic_filter "$ANISO_ENUM" 2>/dev/null || true
-    setprop cpm.compositor.backchannel.anisotropic_filter "$ANISO_ENUM" 2>/dev/null || true
+    set_prop xr.headset_hal.supersample_bp "$BP"
+    set_prop compositor.anisotropic_filter "$ANISO_ENUM"
+    set_prop cpm.compositor.backchannel.anisotropic_filter "$ANISO_ENUM"
+
+    if [ "$BP" -gt 0 ]; then
+        set_prop ro.sf.lcd_density "$PANEL_DPI"
+        set_prop ix.sysui.foveation_level "0"
+        set_prop ix.sysui.msaa_sample_count "${MSAA:-4}"
+    else
+        set_prop ro.sf.lcd_density "240"
+        set_prop ix.sysui.foveation_level "1"
+        set_prop ix.sysui.msaa_sample_count "0"
+    fi
+    apply_2d_panel_wm "$PANEL_DPI" "$BP"
 }
 
 restart_userspace() {
     echo "Restarting Android XR HAL + userspace in background (detached so Wi-Fi ADB stays safe)..."
-    nohup sh -c 'stop; stop android.hardware.xr-service; sleep 1; start android.hardware.xr-service; start' >/dev/null 2>&1 </dev/null &
+    nohup sh -c 'stop; stop android.hardware.xr-service; /system/bin/sleep 1; start android.hardware.xr-service; start' >/dev/null 2>&1 </dev/null &
 }
 
 cmd="${1:-status}"
 RESTART="0"
+PANEL_OVERRIDE=""
+MSAA_OVERRIDE=""
+ANISO_ARG=""
+
+shift_idx=0
 for arg in "$@"; do
-    [ "$arg" = "--restart" ] && RESTART="1"
+    shift_idx=$((shift_idx + 1))
+    [ "$shift_idx" -eq 1 ] && continue
+    case "$arg" in
+        --restart)       RESTART="1" ;;
+        --no-2d|--2d=0)  PANEL_OVERRIDE="0" ;;
+        --2d|--2d=1)     PANEL_OVERRIDE="1" ;;
+        --msaa=*)        MSAA_OVERRIDE="${arg#--msaa=}" ;;
+        *)               [ -z "$ANISO_ARG" ] && ANISO_ARG="$arg" ;;
+    esac
 done
 
 case "$cmd" in
@@ -169,33 +261,28 @@ case "$cmd" in
     off)
         load_cfg
         SCALE="0"
-        LABEL="off (1920x1200/eye stock, max 1920x1200/eye)"
+        LABEL="off (1920x1200/eye stock, 240 dpi stock)"
         ANISO="0"
-        [ -n "${2:-}" ] && [ "${2:-}" != "--restart" ] && ANISO="$2"
         ;;
     1|1.0|1.0x|stock)
         load_cfg
         SCALE="1.0"
         LABEL="1.0x (1920x1200/eye, max 2880x1800/eye)"
-        [ -n "${2:-}" ] && [ "${2:-}" != "--restart" ] && ANISO="$2"
         ;;
     1.25|1.25x)
         load_cfg
         SCALE="1.25"
-        LABEL="1.25x (2400x1500/eye)"
-        [ -n "${2:-}" ] && [ "${2:-}" != "--restart" ] && ANISO="$2"
+        LABEL="1.25x (2400x1500/eye, 300 dpi 2D panels)"
         ;;
     1.33|1.33x|default)
         load_cfg
         SCALE="1.333333"
-        LABEL="1.33x (2560x1600/eye)"
-        [ -n "${2:-}" ] && [ "${2:-}" != "--restart" ] && ANISO="$2"
+        LABEL="1.33x (2560x1600/eye, 320 dpi 2D panels)"
         ;;
     1.5|1.50|1.5x)
         load_cfg
         SCALE="1.5"
-        LABEL="1.50x (2880x1800/eye)"
-        [ -n "${2:-}" ] && [ "${2:-}" != "--restart" ] && ANISO="$2"
+        LABEL="1.50x (2880x1800/eye, 360 dpi 2D panels)"
         ;;
     [0-9]*)
         load_cfg
@@ -206,10 +293,9 @@ case "$cmd" in
         fi
         SCALE="$RAW"
         LABEL="${RAW}x"
-        [ -n "${2:-}" ] && [ "${2:-}" != "--restart" ] && ANISO="$2"
         ;;
     *)
-        echo "Usage: xr-ss [status | 1.0 | 1.25 | 1.33 | 1.5 | off | <scale>] [0|2|4|8|16] [--restart]" >&2
+        echo "Usage: xr-ss [status | 1.0 | 1.25 | 1.33 | 1.5 | off | <scale>] [0|2|4|8|16] [--2d|--no-2d] [--msaa=0|2|4] [--restart]" >&2
         exit 1
         ;;
 esac
@@ -219,22 +305,30 @@ if [ "$cmd" != "status" ] && [ "$cmd" != "--restart" ] && [ "$cmd" != "restart" 
         echo "Error: $STOCK_JSON not found (is xreal_supersample installed?)" >&2
         exit 1
     fi
+    [ -n "$ANISO_ARG" ] && ANISO="$ANISO_ARG"
+    [ -n "$PANEL_OVERRIDE" ] && PANEL_2D="$PANEL_OVERRIDE"
+    [ -n "$MSAA_OVERRIDE" ] && MSAA="$MSAA_OVERRIDE"
+
     ANISO_ENUM="$(aniso_to_enum "$ANISO")"
     ANISO="$(aniso_to_samples "$ANISO_ENUM")"
     BP="$(scale_to_bp "$SCALE")"
+    PANEL_DPI="$(calc_panel_dpi "$SCALE" "$PANEL_2D")"
+
     {
         echo "SCALE=\"$SCALE\""
         echo "LABEL=\"$LABEL\""
         echo "ANISO=\"$ANISO\""
+        echo "PANEL_2D=\"$PANEL_2D\""
+        echo "MSAA=\"$MSAA\""
     } > "$CFG_ENV"
 
     "$GEN_BIN" "$STOCK_JSON" "$OUT_JSON" "$SCALE" "$ANISO"
-    stage_bind_mounts "$ANISO_ENUM" "$BP"
-    echo "Updated supersampling config: $LABEL (bp=$BP, aniso=${ANISO}x [enum=${ANISO_ENUM}])."
+    stage_bind_mounts "$ANISO_ENUM" "$BP" "$PANEL_DPI"
+    echo "Updated supersampling config: $LABEL (bp=$BP, aniso=${ANISO}x [enum=${ANISO_ENUM}], 2D=${PANEL_DPI}dpi, msaa=${MSAA}x)."
     show_status
     if [ "$RESTART" = "1" ]; then
         restart_userspace
     else
-        echo "Note: Run 'adb reboot' (recommended) or 'xr-ss --restart' for CPM/SpaceFlinger to reallocate swapchains."
+        echo "Note: Run 'adb reboot' (recommended) or 'xr-ss --restart' for Zygote/SpaceFlinger/CPM to apply new buffers."
     fi
 fi

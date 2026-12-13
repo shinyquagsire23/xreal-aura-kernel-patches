@@ -1,6 +1,6 @@
 id=xreal_supersample
-name=XREAL Aura Eye-Buffer Supersampling & Anisotropic Filtering
-version=v1.0.0
-versionCode=100
+name=XREAL Aura Eye-Buffer & 2D Panel Supersampling
+version=v1.1.0
+versionCode=110
 author=maxamillion
-description=Enables 1.33x (2560x1600/eye, configurable via xr-ss) eye-buffer supersampling and 8x anisotropic filtering in SpaceFlinger, CPM, and OpenXR on XREAL Aura (axrpuck).
+description=Enables 1.33x-1.50x eye-buffer supersampling, 8x anisotropic filtering, lockstep 2D app/Home Menu high-DPI rendering, 4x SpaceFlinger MSAA, and SysUI defoveation on XREAL Aura (axrpuck).

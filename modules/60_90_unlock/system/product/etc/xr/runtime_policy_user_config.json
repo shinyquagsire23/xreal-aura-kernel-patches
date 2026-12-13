@@ -1,0 +1,7 @@
+{
+  "policies": {
+    "refreshRateAdjustment": {
+      "enabled": true
+    }
+  }
+}

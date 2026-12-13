@@ -1,0 +1,68 @@
+#!/system/bin/sh
+# xr-hz: Query or control XREAL Aura display refresh rate via CPM (IXrRuntimeServer)
+set -e
+
+# IXrRuntimeServer AIDL transaction codes (Android XR / axrpuck):
+#   47 (0x2f): getRefreshRate(out float)
+#   49 (0x31): requestDisplayRefreshRate(float)  [0.0 = auto policy, 60/72/90 = manual pin]
+#  127 (0x7f): getSystemInfo(out XRSystemInfo)
+
+read_cpm_hz() {
+    service call cpm 47 2>/dev/null | awk '
+    /Parcel\(/ {
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^[0-9a-fA-F]{8}$/ && $i != "00000000") {
+                hex = $i
+                val = 0
+                for (j = 1; j <= 8; j++) {
+                    c = substr(hex, j, 1)
+                    d = index("0123456789abcdef", tolower(c)) - 1
+                    val = val * 16 + d
+                }
+                sign = int(val / 2147483648) ? -1 : 1
+                ex = int(val / 8388608) % 256
+                mant = val % 8388608
+                if (ex == 0) {
+                    printf "0.0\n"
+                } else {
+                    f = sign * (1 + mant / 8388608.0) * (2 ^ (ex - 127))
+                    printf "%.2f\n", f
+                }
+                exit
+            }
+        }
+    }'
+}
+
+show_status() {
+    hz="$(read_cpm_hz || true)"
+    echo "CPM active refresh rate : ${hz:-unknown} Hz"
+    dumpsys display 2>/dev/null | grep -E 'HDMI Screen.*modeId' | sed 's/^  */DisplayManager          : /' | head -n 1 || true
+    if [ "$(id -u)" = "0" ]; then
+        dp_line="$(dmesg 2>/dev/null | grep 'dp_panel_resolution_info' | grep -v 'DP RESOLUTION:' | tail -n 1 || true)"
+        if [ -n "$dp_line" ]; then
+            echo "DP link (msm_drm)       : $dp_line"
+        fi
+    fi
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+    status)
+        show_status
+        ;;
+    60|72|90)
+        service call cpm 49 f "$cmd" >/dev/null
+        sleep 1
+        show_status
+        ;;
+    auto|0|reset)
+        service call cpm 49 f 0 >/dev/null
+        sleep 1
+        show_status
+        ;;
+    *)
+        echo "Usage: xr-hz [status | 60 | 72 | 90 | auto]" >&2
+        exit 1
+        ;;
+esac

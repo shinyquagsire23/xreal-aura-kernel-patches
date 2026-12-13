@@ -3,3 +3,4 @@ work/
 boot-*.img
 Image*
 stock_bins/*.img
+modules/*/*.zip

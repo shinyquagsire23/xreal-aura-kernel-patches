@@ -1,0 +1,6 @@
+id=xreal_60_90_unlock
+name=XREAL Aura 60Hz & 90Hz Refresh Rate Unlock
+version=v1.0.0
+versionCode=100
+author=maxamillion
+description=Unlocks 60Hz/72Hz/90Hz DisplayPort modes on XREAL Aura (OpenXR + 2D), enables automatic 60Hz/90Hz media & app frame-rate matching, and installs xr-hz CLI switcher.

@@ -1,6 +1,6 @@
 # `60_90_unlock` — XREAL Aura 60 Hz & 90 Hz Refresh Rate Unlock (KernelSU Module)
 
-Unlocks **60 Hz**, **72 Hz**, and **90 Hz** DisplayPort refresh rates on the **XREAL Aura Android XR Puck (`axrpuck`)** + **XREAL 1 Ultra** glasses, enables **OpenXR** `XR_FB_display_refresh_rate` selection (`60` / `72` / `90`), enables automatic **60 Hz media frame-rate matching** (keeping **72 Hz** as the idle default), and installs an `xr-hz` CLI helper.
+Unlocks **60 Hz**, **72 Hz**, and **90 Hz** DisplayPort refresh rates on the **XREAL Aura Android XR Puck (`axrpuck`)** + **XREAL 1 Ultra** glasses, enables **OpenXR** `XR_FB_display_refresh_rate` selection (`60` / `72` / `90`), enables automatic **60 Hz media frame-rate matching** and **Wired Mirroring (DisplayPort-In / LT7911UXC) refresh-rate matching** (keeping **72 Hz** as the idle default), and installs an `xr-hz` CLI helper.
 
 No proprietary binaries are stored in this repository — `customize.sh` patches the device's own `/system/bin/surfaceflinger`, `/system/lib64/libsurfaceflinger.so`, and `/product/etc/xr/runtime_policy_config.json` on-device at module installation time.
 
@@ -27,6 +27,9 @@ No proprietary binaries are stored in this repository — `customize.sh` patches
      - **Idle XR Home & standard 2D scrolling in HSM (`NoVote` = `0`, transient scroll `Max` = `90`):** Stay rock-solid at **72 Hz** default with zero spurious DisplayPort mode switches (and **24 fps** cinema stays at **72 Hz** for exact 3:3 cadence).
      - **30 fps / 60 fps media playback (HSM floating windows & FSM fullscreen):** Automatically switches to **60 Hz**, and returns to **72 Hz** when playback stops.
      - **90 Hz OpenXR, FSM apps, & explicit `preferredDisplayModeId` requests:** Automatically switches to **90 Hz** (note: some VR streaming clients such as OpenVRLink hide `< 72 Hz` in their own UI even though OpenXR `xrEnumerateDisplayRefreshRatesFB` advertises `{60, 72, 90}`).
+5. **Wired Mirroring / DisplayPort-In Refresh-Rate Matching (`xr-dpin-watch` + `service.sh`):**
+   - `WiredMirrorGen3` (`com.google.android.apps.vr.wiredmirror`) receives `extra_refresh_rate` from `DisplayPortInManagerService` (fed by the `lt7911uxc` DP->CSI bridge) and stores it in `DisplayPortState.pb`, but never reads `fps` or calls `SurfaceControl.Transaction.setFrameRate(...)` (R8 even dead-code-eliminated `Mirroring.getFps()`).
+   - `service.sh` starts an event-driven watcher (`xr-dpin-watch`, 0% idle CPU — blocks on `DisplayPortInManagerService` & `Camera2ClientBase` log events) that automatically matches the XREAL 1 Ultra refresh rate whenever `WiredMirror` holds Camera ID `5` open (`~30/60/120 fps` -> **60 Hz**, `~24/48/72 fps` -> **72 Hz**, `~45/90 fps` -> **90 Hz**) and restores **72 Hz** default as soon as `WiredMirror` pauses/closes or the DP-In cable is unplugged. Manual `xr-hz 60|72|90` pins always take precedence until `xr-hz auto`.
 
 ---
 

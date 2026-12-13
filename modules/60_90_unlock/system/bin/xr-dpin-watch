@@ -1,0 +1,339 @@
+#!/system/bin/sh
+# xr-dpin-watch: Event-driven DisplayPort-In (LT7911UXC + WiredMirror) refresh-rate
+# auto-matcher for XREAL Aura (axrpuck).
+#
+# Why this exists:
+#   WiredMirrorGen3 (com.google.android.apps.vr.wiredmirror) receives
+#   `extra_refresh_rate` from DisplayPortInManagerService and saves it in
+#   DisplayPortState.pb / Mirroring(width, height, fps, audioConfig), but never
+#   reads `fps` or calls Surface/SurfaceControl.setFrameRate().
+#
+# How this works (0% idle CPU, zero polling):
+#   Blocks on `logcat` filtered strictly to `DisplayPortInManagerService:V` and
+#   `Camera2ClientBase:I`:
+#     - Tracks incoming LT7911UXC DP-In FPS on `VIDEO_READY` / `VIDEO_AUDIO_READY`
+#       (ignoring trailing `DP_TRAINING_SUCCESS` FPS=0.00 events, and clearing on
+#       `DISCONNECT` / `VIDEO_OR_AUDIO_NOT_READY` / `DP_TRAINING_FAILED`).
+#     - Tracks whether WiredMirror actively holds Camera ID 5 (`lt7911uxc` CSI)
+#       open (`Camera 5: Opened` vs `~Camera2ClientBase ... Camera Id 5`).
+#     - When Camera 5 is open + DP-In FPS is valid (and no manual `xr-hz 60|72|90`
+#       pin is active), automatically matches the XREAL 1 Ultra DisplayPort rate:
+#         * ~30 / ~60 / ~120 fps -> 60 Hz (via CPM tx 53 2D FIXED_SOURCE vote)
+#         * ~24 / ~48 / ~72 fps  -> 72 Hz (native default)
+#         * ~45 / ~90 fps        -> 90 Hz (via CPM tx 49 while Camera 5 is open)
+#     - Automatically clears back to 72 Hz default when WiredMirror pauses/closes
+#       or the DP-In cable is unplugged.
+
+STATE_DIR="/dev/.xr_60_90_unlock_state"
+STATE_ENV="$STATE_DIR/state.env"
+MANUAL_FILE="$STATE_DIR/manual_hz"
+PID_FILE="$STATE_DIR/watcher.pid"
+
+mkdir -p "$STATE_DIR"
+
+map_fps_to_hz() {
+    awk -v f="${1:-0}" 'BEGIN {
+        fps = f + 0.0
+        if (fps <= 0.0) { print 0; exit }
+        if ((fps >= 55.0 && fps <= 63.5) || (fps >= 28.5 && fps <= 31.5) || (fps >= 117.0 && fps <= 122.0)) {
+            print 60; exit
+        }
+        if ((fps >= 85.0 && fps <= 95.0) || (fps >= 43.5 && fps <= 46.5)) {
+            print 90; exit
+        }
+        if ((fps >= 69.0 && fps <= 76.0) || (fps >= 23.0 && fps <= 25.5) || (fps >= 47.0 && fps <= 49.0)) {
+            print 72; exit
+        }
+        print 0
+    }'
+}
+
+# Fallback reader for WiredMirror's DisplayPortState.pb protobuf (in case dmesg
+# ringbuffer rotated after long uptime while DP-In remained connected).
+# Schema: field 2 (0x10) = state (2 = connected), field 3 (0x1a) = video_info
+#   submessage: field 1 (0x08) = width, field 2 (0x10) = height, field 3 (0x18) = fps
+read_pb_fps() {
+    PB="/data/user/0/com.google.android.apps.vr.wiredmirror/files/DisplayPortState.pb"
+    [ -f "$PB" ] || { echo "0"; return; }
+    xxd -p "$PB" 2>/dev/null | tr -d '\n ' | awk '
+    function hex2byte(h,    i, c, v) {
+        v = 0
+        for (i = 1; i <= 2; i++) {
+            c = tolower(substr(h, i, 1))
+            v = v * 16 + index("0123456789abcdef", c) - 1
+        }
+        return v
+    }
+    function read_varint(    b, shift, res) {
+        res = 0
+        shift = 1
+        while (pos <= n) {
+            b = bytes[pos++]
+            res = res + (b % 128) * shift
+            if (b < 128) return res
+            shift = shift * 128
+        }
+        return res
+    }
+    {
+        n = int(length($0) / 2)
+        for (i = 1; i <= n; i++) bytes[i] = hex2byte(substr($0, (i - 1) * 2 + 1, 2))
+        pos = 1
+        state = 0
+        fps = 0
+        while (pos <= n) {
+            tag = read_varint()
+            wt = tag % 8
+            fn = int(tag / 8)
+            if (wt == 0) {
+                val = read_varint()
+                if (fn == 2) state = val
+            } else if (wt == 2) {
+                len = read_varint()
+                endp = pos + len
+                if (fn == 3) {
+                    while (pos < endp && pos <= n) {
+                        stag = read_varint()
+                        swt = stag % 8
+                        sfn = int(stag / 8)
+                        if (swt == 0) {
+                            sval = read_varint()
+                            if (sfn == 3) fps = sval
+                        } else if (swt == 2) {
+                            slen = read_varint()
+                            pos += slen
+                        } else {
+                            break
+                        }
+                    }
+                }
+                pos = endp
+            } else {
+                break
+            }
+        }
+        if (state == 2 && fps > 0) print fps
+        else print 0
+    }'
+}
+
+seed_initial_state() {
+    WM_UID="10102"
+    CAM_OPEN="0"
+    DPIN_FPS="0"
+
+    # 1. Seed active Camera 5 open state + WiredMirror UID from cameraserver
+    if dumpsys media.camera 2>/dev/null | grep -q 'Camera ID: 5,.*Client Package Name: com.google.android.apps.vr.wiredmirror'; then
+        CAM_OPEN="1"
+    fi
+    DETECTED_UID="$(stat -c '%u' /data/user/0/com.google.android.apps.vr.wiredmirror 2>/dev/null || true)"
+    if [ -n "$DETECTED_UID" ] && [ "$DETECTED_UID" -gt 0 ] 2>/dev/null; then
+        WM_UID="$DETECTED_UID"
+    fi
+
+    # 2. Seed DP-In FPS from sysfs -> dmesg -> DisplayPortState.pb
+    STREAM_INFO="/sys/devices/platform/soc/soc:lt7911uxc/lt7911_stream_info"
+    MIPI="$(cat /sys/devices/platform/soc/soc:lt7911uxc/lt7911_mipi_status 2>/dev/null || echo 0)"
+    SYS_CONNECTED="0"
+    if [ -r "$STREAM_INFO" ]; then
+        SYS_STATE="$(awk -F= '/^STATE=/{print $2}' "$STREAM_INFO" 2>/dev/null)"
+        SYS_FPS="$(awk -F= '/^FPS=/{print $2}' "$STREAM_INFO" 2>/dev/null)"
+        case "$SYS_STATE" in
+            VIDEO_READY|VIDEO_AUDIO_READY|DP_TRAINING_SUCCESS|HDR_STR_READY)
+                SYS_CONNECTED="1"
+                if awk -v f="${SYS_FPS:-0}" 'BEGIN{exit !(f+0 > 0)}'; then
+                    DPIN_FPS="$SYS_FPS"
+                fi
+                ;;
+        esac
+    fi
+
+    if [ "$DPIN_FPS" = "0" ] && { [ "$SYS_CONNECTED" = "1" ] || [ "$MIPI" = "1" ] || [ "$CAM_OPEN" = "1" ]; }; then
+        DMESG_FPS="$(dmesg 2>/dev/null | grep 'lt7911uxc' | awk '
+        /DPIN cable is removed/ { fps = "0" }
+        /irq:[0-9-]+, w:[0-9]+, h:[0-9]+, fps:[0-9.]+/ {
+            irq = ""
+            f = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^irq:/) {
+                    irq = $i; sub(/^irq:/, "", irq); sub(/,$/, "", irq)
+                } else if ($i ~ /^fps:/) {
+                    f = $i; sub(/^fps:/, "", f); sub(/,$/, "", f)
+                }
+            }
+            if (irq == "1" || irq == "3") {
+                if (f + 0 > 0) fps = f
+            } else if (irq == "0" || irq == "-1") {
+                fps = "0"
+            }
+        }
+        END { print (fps != "" ? fps : "0") }')"
+        if [ -n "$DMESG_FPS" ] && [ "$DMESG_FPS" != "0" ]; then
+            DPIN_FPS="$DMESG_FPS"
+        fi
+    fi
+
+    if [ "$DPIN_FPS" = "0" ] && { [ "$SYS_CONNECTED" = "1" ] || [ "$MIPI" = "1" ] || [ "$CAM_OPEN" = "1" ]; }; then
+        PB_FPS="$(read_pb_fps)"
+        if [ -n "$PB_FPS" ] && [ "$PB_FPS" != "0" ]; then
+            DPIN_FPS="$PB_FPS"
+        fi
+    fi
+}
+
+write_state_env() {
+    TMP_ENV="$STATE_ENV.tmp.$$"
+    {
+        echo "DPIN_FPS=\"$DPIN_FPS\""
+        echo "CAM_OPEN=\"$CAM_OPEN\""
+        echo "WM_UID=\"$WM_UID\""
+        echo "TARGET_HZ=\"$TARGET_HZ\""
+        echo "APPLIED_MODE=\"$APPLIED_MODE\""
+    } > "$TMP_ENV"
+    mv -f "$TMP_ENV" "$STATE_ENV"
+}
+
+apply_state() {
+    FORCE="${1:-0}"
+    if [ "$CAM_OPEN" = "1" ]; then
+        TARGET_HZ="$(map_fps_to_hz "$DPIN_FPS")"
+    else
+        TARGET_HZ="0"
+    fi
+
+    if [ -f "$MANUAL_FILE" ]; then
+        if [ "$APPLIED_MODE" = "vote_60" ]; then
+            service call cpm 53 i32 0 >/dev/null 2>&1 || true
+        fi
+        APPLIED_MODE="manual_override"
+        write_state_env
+        return
+    fi
+
+    DESIRED_MODE="idle"
+    case "$TARGET_HZ" in
+        60) DESIRED_MODE="vote_60" ;;
+        90) DESIRED_MODE="pin_90" ;;
+        72|0|*) DESIRED_MODE="idle" ;;
+    esac
+
+    if [ "$FORCE" != "1" ] && [ "$DESIRED_MODE" = "$APPLIED_MODE" ]; then
+        write_state_env
+        return
+    fi
+
+    case "$DESIRED_MODE" in
+        vote_60)
+            if [ "$APPLIED_MODE" = "pin_90" ]; then
+                service call cpm 49 f 0 >/dev/null 2>&1 || true
+            fi
+            service call cpm 53 i32 1 i32 1 i32 28 i32 "$WM_UID" f 60 i32 1 i32 0 f 1 i32 1 >/dev/null 2>&1 || true
+            echo "[$(date)] DP-In active (fps=$DPIN_FPS, uid=$WM_UID) -> voted 60 Hz"
+            ;;
+        pin_90)
+            if [ "$APPLIED_MODE" = "vote_60" ]; then
+                service call cpm 53 i32 0 >/dev/null 2>&1 || true
+            fi
+            service call cpm 49 f 90 >/dev/null 2>&1 || true
+            echo "[$(date)] DP-In active (fps=$DPIN_FPS, uid=$WM_UID) -> switched to 90 Hz"
+            ;;
+        idle)
+            if [ "$APPLIED_MODE" = "vote_60" ] || [ "$FORCE" = "1" ]; then
+                service call cpm 53 i32 0 >/dev/null 2>&1 || true
+            fi
+            if [ "$APPLIED_MODE" = "pin_90" ]; then
+                service call cpm 49 f 0 >/dev/null 2>&1 || true
+            fi
+            if [ "$APPLIED_MODE" != "idle" ] && [ "$APPLIED_MODE" != "reapply" ] && [ -n "$APPLIED_MODE" ]; then
+                echo "[$(date)] DP-In inactive/72Hz (fps=$DPIN_FPS, cam_open=$CAM_OPEN) -> restored default 72 Hz policy"
+            fi
+            ;;
+    esac
+
+    APPLIED_MODE="$DESIRED_MODE"
+    write_state_env
+}
+
+# One-shot re-evaluation entrypoint used by `xr-hz auto`
+if [ "${1:-}" = "--reapply" ]; then
+    if [ -f "$STATE_ENV" ]; then
+        # shellcheck disable=SC1090
+        . "$STATE_ENV"
+    else
+        seed_initial_state
+    fi
+    APPLIED_MODE="reapply"
+    if dumpsys media.camera 2>/dev/null | grep -q 'Camera ID: 5,.*Client Package Name: com.google.android.apps.vr.wiredmirror'; then
+        CAM_OPEN="1"
+    else
+        CAM_OPEN="0"
+    fi
+    if [ "$DPIN_FPS" = "0" ] && [ "$CAM_OPEN" = "1" ]; then
+        seed_initial_state
+    fi
+    apply_state 1
+    exit 0
+fi
+
+# Prevent duplicate daemon instances
+if [ -f "$PID_FILE" ]; then
+    OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$$" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+        kill "$OLD_PID" 2>/dev/null || true
+    fi
+fi
+echo "$$" > "$PID_FILE"
+
+echo "=== xr-dpin-watch started (pid=$$, $(date)) ==="
+APPLIED_MODE="idle"
+seed_initial_state
+echo "[$(date)] Initial state: dpin_fps=$DPIN_FPS cam_open=$CAM_OPEN wm_uid=$WM_UID"
+apply_state 1
+
+while true; do
+    logcat -b main,system -v brief -T 1 DisplayPortInManagerService:V Camera2ClientBase:I *:S 2>/dev/null | \
+    while IFS= read -r line; do
+        if [ -f "$STATE_ENV" ]; then
+            # shellcheck disable=SC1090
+            . "$STATE_ENV"
+        fi
+        case "$line" in
+            *"DisplayPortInManagerService"*": Received DP-In UEvent:"*)
+                EV_STATE="$(printf '%s\n' "$line" | sed -n 's/.*STATE=\([^,}]*\).*/\1/p')"
+                EV_FPS="$(printf '%s\n' "$line" | sed -n 's/.*FPS=\([0-9.]*\).*/\1/p')"
+                case "$EV_STATE" in
+                    VIDEO_READY|VIDEO_AUDIO_READY)
+                        if [ -n "$EV_FPS" ] && awk -v f="$EV_FPS" 'BEGIN{exit !(f+0 > 0)}'; then
+                            DPIN_FPS="$EV_FPS"
+                            apply_state 0
+                        fi
+                        ;;
+                    DP_TRAINING_SUCCESS|HDR_STR_READY)
+                        # Trailing link-training notification has FPS=0.00; keep active DPIN_FPS
+                        ;;
+                    DISCONNECT|VIDEO_OR_AUDIO_NOT_READY|DP_TRAINING_FAILED|UNKNOWN)
+                        DPIN_FPS="0"
+                        apply_state 0
+                        ;;
+                esac
+                ;;
+            *"Camera2ClientBase"*": Camera 5: Opened. Client: com.google.android.apps.vr.wiredmirror"*)
+                CAM_OPEN="1"
+                EV_UID="$(printf '%s\n' "$line" | sed -n 's/.*UID \([0-9]*\).*/\1/p')"
+                [ -n "$EV_UID" ] && WM_UID="$EV_UID"
+                if [ "$DPIN_FPS" = "0" ]; then
+                    PB_FPS="$(read_pb_fps)"
+                    [ -n "$PB_FPS" ] && [ "$PB_FPS" != "0" ] && DPIN_FPS="$PB_FPS"
+                fi
+                apply_state 0
+                ;;
+            *"Camera2ClientBase"*"Camera Id 5 completed. Client was: com.google.android.apps.vr.wiredmirror"*)
+                CAM_OPEN="0"
+                apply_state 0
+                ;;
+        esac
+    done
+    sleep 2
+    seed_initial_state
+    apply_state 0
+done

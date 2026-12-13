@@ -5,7 +5,14 @@ set -e
 # IXrRuntimeServer AIDL transaction codes (Android XR / axrpuck):
 #   47 (0x2f): getRefreshRate(out float)
 #   49 (0x31): requestDisplayRefreshRate(float)  [0.0 = auto policy, 60/72/90 = manual pin]
+#   53 (0x35): setAdditionalFrameRateVotes(in XRFrameRateVote[])
 #  127 (0x7f): getSystemInfo(out XRSystemInfo)
+
+STATE_DIR="/dev/.xr_60_90_unlock_state"
+STATE_ENV="$STATE_DIR/state.env"
+MANUAL_FILE="$STATE_DIR/manual_hz"
+PID_FILE="$STATE_DIR/watcher.pid"
+DPIN_WATCH="/data/adb/modules/xreal_60_90_unlock/system/bin/xr-dpin-watch"
 
 read_cpm_hz() {
     service call cpm 47 2>/dev/null | awk '
@@ -36,7 +43,36 @@ read_cpm_hz() {
 
 show_status() {
     hz="$(read_cpm_hz || true)"
-    echo "CPM active refresh rate : ${hz:-unknown} Hz"
+    if [ -f "$MANUAL_FILE" ]; then
+        pin="$(cat "$MANUAL_FILE" 2>/dev/null || true)"
+        echo "CPM active refresh rate : ${hz:-unknown} Hz (manual lock: ${pin} Hz)"
+    else
+        echo "CPM active refresh rate : ${hz:-unknown} Hz (auto policy)"
+    fi
+
+    if [ -f "$STATE_ENV" ]; then
+        DPIN_FPS="0"
+        CAM_OPEN="0"
+        TARGET_HZ="0"
+        APPLIED_MODE="idle"
+        # shellcheck disable=SC1090
+        . "$STATE_ENV"
+        WATCH_STATE="stopped"
+        if [ -f "$PID_FILE" ]; then
+            WPID="$(cat "$PID_FILE" 2>/dev/null || true)"
+            if [ -n "$WPID" ] && kill -0 "$WPID" 2>/dev/null; then
+                WATCH_STATE="pid $WPID"
+            fi
+        fi
+        if [ "$CAM_OPEN" = "1" ] && [ "$DPIN_FPS" != "0" ]; then
+            echo "DP-In (WiredMirror)     : streaming ${DPIN_FPS} fps -> target ${TARGET_HZ} Hz [${APPLIED_MODE}, watcher: ${WATCH_STATE}]"
+        elif [ "$DPIN_FPS" != "0" ]; then
+            echo "DP-In (WiredMirror)     : cable ready (${DPIN_FPS} fps, app paused/closed) [${APPLIED_MODE}, watcher: ${WATCH_STATE}]"
+        else
+            echo "DP-In (WiredMirror)     : disconnected [watcher: ${WATCH_STATE}]"
+        fi
+    fi
+
     dumpsys display 2>/dev/null | grep -E 'HDMI Screen.*modeId' | sed 's/^  */DisplayManager          : /' | head -n 1 || true
     if [ "$(id -u)" = "0" ]; then
         dp_line="$(dmesg 2>/dev/null | grep 'dp_panel_resolution_info' | grep -v 'DP RESOLUTION:' | tail -n 1 || true)"
@@ -52,12 +88,24 @@ case "$cmd" in
         show_status
         ;;
     60|72|90)
+        mkdir -p "$STATE_DIR"
+        echo "$cmd" > "$MANUAL_FILE"
+        service call cpm 53 i32 0 >/dev/null 2>&1 || true
         service call cpm 49 f "$cmd" >/dev/null
+        if [ -f "$STATE_ENV" ]; then
+            sed -i 's/^APPLIED_MODE=.*/APPLIED_MODE="manual_override"/' "$STATE_ENV" 2>/dev/null || true
+        fi
         sleep 1
         show_status
         ;;
     auto|0|reset)
+        rm -f "$MANUAL_FILE"
         service call cpm 49 f 0 >/dev/null
+        if [ -x "$DPIN_WATCH" ]; then
+            "$DPIN_WATCH" --reapply >/dev/null 2>&1 || true
+        else
+            service call cpm 53 i32 0 >/dev/null 2>&1 || true
+        fi
         sleep 1
         show_status
         ;;

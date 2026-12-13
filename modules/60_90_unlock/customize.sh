@@ -207,9 +207,12 @@ set_perm "$MODPATH/system/product/etc/xr/runtime_policy_user_config.json" 0 0 06
 set_perm "$SF_DST" 0 2000 0755 u:object_r:surfaceflinger_exec:s0
 set_perm "$LIB_DST" 0 0 0644 u:object_r:system_lib_file:s0
 set_perm "$MODPATH/system/bin/xr-hz" 0 2000 0755 u:object_r:system_file:s0
+set_perm "$MODPATH/system/bin/xr-dpin-watch" 0 2000 0755 u:object_r:system_file:s0
+set_perm "$MODPATH/service.sh" 0 0 0755 u:object_r:system_file:s0
 
 if [ -d /data/adb/ksu/bin ]; then
     ln -sf /data/adb/modules/xreal_60_90_unlock/system/bin/xr-hz /data/adb/ksu/bin/xr-hz
+    ln -sf /data/adb/modules/xreal_60_90_unlock/system/bin/xr-dpin-watch /data/adb/ksu/bin/xr-dpin-watch
 fi
 
 ui_print "- Installed 60_90_unlock! Reboot to activate."

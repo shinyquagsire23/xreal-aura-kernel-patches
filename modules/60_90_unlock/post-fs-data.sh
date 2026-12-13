@@ -18,9 +18,10 @@ STAGE="/dev/.xr_60_90_unlock"
 {
     echo "=== xreal_60_90_unlock post-fs-data ($(date)) ==="
 
-    # Ensure xr-hz CLI is available on /data/adb/ksu/bin PATH
+    # Ensure xr-hz and xr-dpin-watch CLIs are available on /data/adb/ksu/bin PATH
     if [ -d /data/adb/ksu/bin ] && [ -x "$MODDIR/system/bin/xr-hz" ]; then
         ln -sf "$MODDIR/system/bin/xr-hz" /data/adb/ksu/bin/xr-hz
+        ln -sf "$MODDIR/system/bin/xr-dpin-watch" /data/adb/ksu/bin/xr-dpin-watch
     fi
 
     mkdir -p "$STAGE"
